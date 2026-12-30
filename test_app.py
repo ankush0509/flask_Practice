@@ -90,6 +90,3 @@ def test_add_student_missing_email(client):
     }
     response = client.post('/add', data=data)
     assert response.status_code == 400
-# Intentional failure for CI/CD assignment verification
-def test_intentional_failure():
-    assert False, "Intentional failure to verify CI/CD pipeline"
