@@ -1,0 +1,212 @@
+name: Flask CI/CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: flask-ec2-production
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports:
+          - 127.0.0.1:27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        id: install
+        run: python -m pip install -r requirements.txt
+
+      - name: Test
+        id: test
+        env:
+          MONGO_URI: mongodb://127.0.0.1:27017/test_student_db
+        run: |
+          export SECRET_KEY="$(openssl rand -hex 32)"
+          python -m pytest -v --tb=short
+
+      - name: Build Docker image
+        id: build
+        run: docker build -t "flask-app:$GITHUB_SHA" .
+
+      - name: Authenticate to AWS with GitHub OIDC
+        id: auth
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ secrets.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: flask-${{ github.run_id }}
+          retry-max-attempts: 3
+
+      - name: Push to Amazon ECR
+        id: push
+        env:
+          REPO: ${{ secrets.ECR_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          account=$(aws sts get-caller-identity --query Account --output text)
+          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
+          image="$registry/$REPO:$GITHUB_SHA"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          docker tag "flask-app:$GITHUB_SHA" "$image"
+          docker push "$image"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+
+      - name: Deploy over SSH through EC2 Instance Connect Endpoint
+        id: deploy
+        shell: bash
+        env:
+          ENDPOINT: ${{ secrets.EC2_ENDPOINT_ID }}
+          PRIVATE_IP: ${{ secrets.EC2_PRIVATE_IP }}
+          HOST: ${{ secrets.EC2_HOST }}
+          HOST_KEYS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          ROOT_PASS: ${{ secrets.MONGO_ROOT_PASSWORD }}
+          APP_SECRET: ${{ secrets.SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          : "${ROOT_PASS:?Missing Mongo password}" "${APP_SECRET:?Missing Flask key}"
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$tmp/key"
+          printf '%s\n' "$HOST_KEYS" | tr -d '\r' > "$tmp/hosts"
+          # The public IP identifies the pinned key. The tunnel uses the private IP.
+          proxy='aws ec2-instance-connect open-tunnel --instance-connect-endpoint-id "$ENDPOINT" --private-ip-address "$PRIVATE_IP" --remote-port 22'
+          ssh_cmd=(ssh -T -i "$tmp/key" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$tmp/hosts"
+            -o "ProxyCommand=$proxy" -o ConnectTimeout=30 "ec2-user@$HOST")
+          # Send secrets over SSH stdin, never as remote command arguments.
+          {
+            printf 'export IMAGE=%q AWS_REGION=%q ROOT_PASS=%q SECRET_KEY=%q\n' "$IMAGE" "$AWS_REGION" "$ROOT_PASS" "$APP_SECRET"
+            cat <<'REMOTE'
+          set -euo pipefail
+          registry=${IMAGE%%/*}
+          export DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$registry"
+          docker pull "$IMAGE"
+          docker network inspect flask-network >/dev/null
+          docker volume inspect flask-mongodb-data >/dev/null
+          if docker container inspect mongodb >/dev/null 2>&1; then
+            docker start mongodb
+          else
+            export MONGO_INITDB_ROOT_PASSWORD="$ROOT_PASS"
+            docker run -d --name mongodb --network flask-network --restart unless-stopped \
+              -v flask-mongodb-data:/data/db -e MONGO_INITDB_ROOT_USERNAME=flaskadmin \
+              -e MONGO_INITDB_ROOT_PASSWORD mongo:7.0
+          fi
+
+          # Use a database-scoped account for Flask. Keep root credentials out of Flask.
+          export APP_PASS=$(python3 -c 'import os,hmac; print(hmac.digest(os.environ["ROOT_PASS"].encode(),b"student_db/flaskapp","sha256").hex())')
+          : "${APP_PASS:?Missing application password}"
+          ready=false
+          for attempt in {1..20}; do
+            if docker exec -e ROOT_PASS -e APP_PASS mongodb mongosh --quiet --host mongodb --eval '
+              const admin = db.getSiblingDB("admin");
+              admin.auth("flaskadmin",process.env.ROOT_PASS);
+              const students = db.getSiblingDB("student_db");
+              if (!students.getUser("flaskapp")) {
+                students.createUser({user:"flaskapp",pwd:process.env.APP_PASS,
+                  roles:[{role:"readWrite",db:"student_db"}]});
+              }
+            ' >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 3
+          done
+          if [[ $ready != true ]]; then echo "MongoDB initialization failed"; exit 1; fi
+          export MONGO_URI="mongodb://flaskapp:$APP_PASS@mongodb:27017/student_db?authSource=student_db"
+          if docker container inspect flask-app >/dev/null 2>&1; then
+            echo "Replacing existing Flask container"
+            docker stop flask-app
+            docker rm flask-app
+          fi
+          docker run -d --name flask-app --network flask-network --restart unless-stopped \
+            -p 5000:5000 -e MONGO_URI -e SECRET_KEY "$IMAGE"
+          REMOTE
+          } | "${ssh_cmd[@]}" 'sudo -n bash -se'
+
+          echo "Checking Flask and MongoDB"
+          "${ssh_cmd[@]}" 'bash -se' <<'VERIFY'
+          set -euo pipefail
+          check_health() {
+            curl -fsS --max-time 8 http://127.0.0.1:5000/health |
+              python3 -c 'import sys,json; d=json.load(sys.stdin); print(d); sys.exit(0 if d.get("status")=="healthy" and d.get("database")=="connected" else 1)'
+          }
+          for attempt in {1..15}; do
+            if check_health; then
+              sleep 5
+              check_health
+              sudo docker ps --filter name=flask-app --format '{{.ID}} {{.Image}} {{.Status}}'
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Deployment failed the health check"
+          exit 1
+          VERIFY
+
+      - name: Email pipeline result
+        if: always()
+        env:
+          OUTCOMES: ${{ toJSON(steps) }}
+          STATUS: ${{ job.status }}
+          HOST: ${{ secrets.EC2_HOST }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: |
+          python3 - <<'PY'
+          import json, os, ssl, smtplib
+          from email.message import EmailMessage
+          e = os.environ
+          steps = json.loads(e["OUTCOMES"])
+          stages = {"checkout":"Checkout", "python":"Python setup", "install":"Install dependencies",
+                    "test":"Test (pytest)", "build":"Docker build", "auth":"Push / AWS authentication",
+                    "push":"Push to ECR", "deploy":"Deploy to EC2 / health verification"}
+          failed = next((label for k,label in stages.items()
+                         if steps.get(k,{}).get("outcome")=="failure"), "Pipeline interrupted")
+          success = e["STATUS"] == "success" and steps.get("deploy",{}).get("outcome") == "success"
+          link = f'{e["GITHUB_SERVER_URL"]}/{e["GITHUB_REPOSITORY"]}/actions/runs/{e["GITHUB_RUN_ID"]}'
+          msg = EmailMessage()
+          msg["From"], msg["To"] = e["SMTP_USERNAME"], e["EMAIL_TO"]
+          if success:
+              msg["Subject"] = f'[SUCCESS] Flask deployed | Run {e["GITHUB_RUN_NUMBER"]}'
+              detail = (f'Flask and MongoDB passed both health checks.\n'
+                        f'EC2 target: {e["HOST"]}\nImage: {e["IMAGE"]}\n'
+                        f'Application: http://{e["HOST"]}:5000/')
+          else:
+              msg["Subject"] = f'[FAILURE] Flask | {failed} | Run {e["GITHUB_RUN_NUMBER"]}'
+              detail = f'Failed stage: {failed}\nDeployment was not verified. Check the failed step in the logs.'
+          msg.set_content(f'{detail}\nBranch: {e["GITHUB_REF_NAME"]}\nCommit: {e["GITHUB_SHA"]}\nRun and logs: {link}')
+          with smtplib.SMTP_SSL("smtp.gmail.com",465,context=ssl.create_default_context(),timeout=30) as smtp:
+              smtp.login(e["SMTP_USERNAME"],e["SMTP_PASSWORD"].replace(" ",""))
+              smtp.send_message(msg)
+          PY

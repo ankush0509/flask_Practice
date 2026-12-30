@@ -61,3 +61,32 @@ def test_delete_student(client):
     response = client.get(f'/delete/{student_id}', follow_redirects=True)
     assert response.status_code == 200
     assert b"Temp User" not in response.data
+
+# Test successful health check
+def test_health_success(client):
+    response = client.get('/health')
+    assert response.status_code == 200
+    assert response.get_json()['status'] == 'healthy'
+
+
+# Test application when MongoDB fails
+def test_health_failure(client):
+    from unittest.mock import patch
+
+    with patch('app.mongo') as mock_mongo:
+        mock_mongo.cx.admin.command.side_effect = Exception(
+            "Database connection failed"
+        )
+        response = client.get('/health')
+        assert response.status_code == 503
+        assert response.get_json()['status'] == 'unhealthy'
+
+
+# Test student registration with missing email
+def test_add_student_missing_email(client):
+    data = {
+        "name": "Test Student",
+        "course": "DevOps"
+    }
+    response = client.post('/add', data=data)
+    assert response.status_code == 400
