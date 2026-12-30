@@ -12,6 +12,8 @@ I deployed the [Flask starter project](https://github.com/mohanDevOps-arch/flask
 | [#2 Intentional failure](https://github.com/ankush0509/flask_Practice/actions/runs/52774194855) | `c6fc5de` | I added a failing assertion. Pytest reported 1 failure and 7 passes. GitHub skipped the build, ECR push and deployment. The email identified the Test stage. | [Failed test](Screenshots/38_Intentional_Pipeline_Failure.png) · [Failure email](Screenshots/39_Failure%20Email.png) |
 | [#3 Redeployment](https://github.com/ankush0509/flask_Practice/actions/runs/52774917489) | `a534a6d` | I removed the failing test. All 7 tests passed and EC2 replaced the Flask container. The student record was still present. | [Redeployment](Screenshots/40_Successful_Redeployment.png) · [Success email](Screenshots/40_redeployment_email.png) · [Saved record](Screenshots/41_Data_Persistence_After_Redeployment.png) |
 
+[Run #4](https://github.com/ankush0509/flask_Practice/actions/runs/52777023136) also passed all seven tests and both health checks after the documentation push.
+
 The deployment logs show the Flask container ID changed from `ace441e18868` to `4ed9a9766e5c`. MongoDB kept its data in the `flask-mongodb-data` volume.
 
 **Application evidence** · [Live application](Screenshots/36_AWS_Live_Application.png) · [Health check](Screenshots/37_AWS_Health_Check.png)
@@ -65,6 +67,63 @@ In **Settings → Secrets and variables → Actions**, add each name below as a 
 
 The deployment builds `MONGO_URI` at runtime for the application user. [The environment template](.env.example) contains placeholders. If the public IP changes, update both the host and the verified host entry.
 
+## Manual deployment if GitHub Actions is unavailable
+
+For an existing installation, select a previously tested image in ECR and copy its full 40-character commit tag. Avoid deploying while another deployment is running. Connect from the allowed administrator IP with `ssh -i /path/to/key.pem ec2-user@<EC2_HOST>`. Verify the host key against the EC2 console.
+
+Run this block in Bash on EC2. It uses the instance role, reuses the installed app's two environment settings without printing them, and leaves MongoDB and its volume in place. It keeps the previous container stopped for rollback until the new one passes both checks. Expect a short interruption.
+
+```bash
+(
+  set -euo pipefail
+  read -rp "ECR commit tag: " tag
+  [[ $tag =~ ^[a-f0-9]{40}$ ]] || exit 1
+  region=ap-southeast-2
+  account=$(aws sts get-caller-identity --query Account --output text --region "$region")
+  registry="$account.dkr.ecr.$region.amazonaws.com"
+  image="$registry/flask-practice:$tag"
+  sudo docker network inspect flask-network >/dev/null
+  sudo docker inspect -f '{{.State.Running}}' mongodb | grep -qx true
+  if sudo docker container inspect flask-previous >/dev/null 2>&1; then
+    echo "Resolve the previous rollback container first."
+    exit 1
+  fi
+  umask 077
+  work=$(mktemp -d)
+  trap 'sudo rm -rf -- "$work"' EXIT
+  sudo docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' flask-app |
+    grep -E '^(MONGO_URI|SECRET_KEY)=' > "$work/app.env"
+  grep -q '^MONGO_URI=.' "$work/app.env"
+  grep -q '^SECRET_KEY=.' "$work/app.env"
+  aws ecr get-login-password --region "$region" |
+    sudo docker --config "$work" login --username AWS --password-stdin "$registry"
+  sudo docker --config "$work" pull "$image"
+  sudo docker stop flask-app
+  sudo docker rename flask-app flask-previous
+  healthy() {
+    curl -fsS --max-time 8 http://127.0.0.1:5000/health |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); print(d); sys.exit(0 if d.get("status")=="healthy" and d.get("database")=="connected" else 1)'
+  }
+  if sudo docker run -d --name flask-app --network flask-network --restart unless-stopped \
+      -p 5000:5000 --env-file "$work/app.env" "$image"; then
+    for attempt in {1..15}; do
+      if healthy && sleep 5 && healthy; then
+        sudo docker rm flask-previous
+        exit 0
+      fi
+      sleep 3
+    done
+  fi
+  echo "Deployment failed. Restoring previous container."
+  sudo docker rm -f flask-app || true
+  sudo docker rename flask-previous flask-app
+  sudo docker start flask-app
+  exit 1
+)
+```
+
+For a first deployment, complete the AWS prerequisites and use the MongoDB initialization block in the [workflow](.github/workflows/ci-cd.yml) with the original credentials supplied securely. The manual recovery block above requires an existing Flask container and a published image.
+
 ## Run the tests locally
 
 With Docker Desktop running, execute these commands in PowerShell from the repository root. Use a disposable database because the fixture clears student records and drops the test database.
@@ -88,10 +147,11 @@ To verify a deployment from an allowed IP, open `http://<EC2_HOST>:5000/` and `h
 | Local MongoDB | [Initial error](Screenshots/04_Error_creating_mongoDB_container.png) · [Running container](Screenshots/04_MongoDB_Container.png) · [Ping](Screenshots/05_MongoDB_Connectivity.png) · [Both containers](Screenshots/06_Flask_MongoDB_Containers.png) |
 | Local application and tests | [Health](Screenshots/07_Application_Health.png) · [Student registration](Screenshots/08_Student_Registration.png) · [Original tests](Screenshots/09_Pytest_Result.png) · [Seven tests](Screenshots/10_Pytest_All_Cases.png) |
 | AWS network | [VPC](Screenshots/VPC_availaiblity.png) · [Subnets](Screenshots/Subnets.png) · [Routes](Screenshots/Routes.png) |
-| ECR and IAM | [Repository](Screenshots/11_AWS_ECR_Repository.png) · [IAM](Screenshots/12_EC2_IAM.png) · [Role](Screenshots/12_EC2_IAM_Role.png) · [Instance profile](Screenshots/13_EC2_Instance_Profile.png) · [Attached role](Screenshots/14_IAM_Role_Attached.png) |
+| ECR and IAM | [Repository](Screenshots/11_AWS_ECR_Repository.png) · [ECR creation output](Screenshots/12_EC2_IAM.png) · [IAM role list](Screenshots/12_EC2_IAM_Role.png) · [Instance profile](Screenshots/13_EC2_Instance_Profile.png) · [Attached role](Screenshots/14_IAM_Role_Attached.png) |
 | EC2 access | [Security group](Screenshots/15_EC2_Security_Group.png) · [Inbound rules](Screenshots/16_EC2_SSH_Inbound_Rules.png) · [Key pair](Screenshots/17_EC2_Key_Pair.png) · [Instance](Screenshots/18_EC2_Instance_Launch.png) · [SSH](Screenshots/19_EC2_SSH_Connection.png) |
 | EC2 Docker setup | [Docker installation](Screenshots/20_EC2_Docker_Installation.png) · [ECR login](Screenshots/21_EC2_ECR_Login.png) · [Network](Screenshots/22_EC2_Docker_Network.png) · [Volume](Screenshots/23_EC2_MongoDB_Volume.png) · [MongoDB image](Screenshots/32_EC2_MongoDB_Image.png) |
 | GitHub authentication | [OIDC provider](Screenshots/24_GitHub_OIDC_Provider.png) · [Trust policy](Screenshots/25_GitHub_IAM_Role.png) · [Push policy](Screenshots/26_GitHub_ECR_Permissions.png) · [Initial secrets](Screenshots/27_GitHub_Secrets.png) |
 | SSH tunnel and secrets | [Endpoint](Screenshots/28_EC2_Instance_Connect_Endpoint.png) · [SSH rule](Screenshots/29_EC2_SSH_Endpoint_Rule.png) · [Tunnel policy](Screenshots/30_GitHub_SSH_Tunnel_Policy.png) · [All secrets](Screenshots/31_GitHub_All_Secrets.png) |
 
 [MIT license](LICENSE)
+
